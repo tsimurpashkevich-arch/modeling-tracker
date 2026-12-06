@@ -108,6 +108,12 @@
   .sbtn.on.s-pending{background:#fef3c7; color:#92400e; border-color:#f59e0b; font-weight:700;}
   .sbtn.on.s-done{background:#dcfce7; color:#166534; border-color:#16a34a; font-weight:700;}
   .sbtn.on.s-rejected,.sbtn.on.s-cancelled{background:#fee2e2; color:#991b1b; border-color:#e11d48; font-weight:700;}
+  .sbtn.on.s-awaiting{background:#e0e7ff; color:#3730a3; border-color:#6366f1; font-weight:700;}
+  .askAmt{margin-top:8px; padding:10px; border:1px solid #f59e0b; background:#fffbeb; border-radius:10px;}
+  .askAmt .q{font-size:12.5px; font-weight:700; margin-bottom:6px;}
+  .askAmt .row{display:flex; gap:6px; flex-wrap:wrap; align-items:center; margin-top:6px;}
+  .askAmt input{max-width:120px;}
+  .tag.awaiting{background:#e0e7ff; color:#3730a3;}
   .edel.armed{color:#fff; background:#e11d48; border-radius:6px; font-size:11px; padding:3px 7px;}
 
   .page{max-width:1060px;}
@@ -183,7 +189,7 @@
 <div class="toast" id="toast"></div>
 
 <script>
-var BUILD_TAG = "v9 · online";
+var BUILD_TAG = "v10 · online";
 var CACHE_KEY = "modeling_entries_cache_v9";
 var db = null;
 var entries = [];
@@ -193,6 +199,7 @@ var addSumType = "gross";
 var canWrite = true;
 var draft = {brand:"", agency:"", date:"", end:"", note:"", amount:"", net:"", pay:"pending", status:""};
 var delArmed = null, delTimer = null;
+var askAmtFor = null, askAmtType = "gross";
 var queues = {};
 
 var MONTHS_RU = ["январь","февраль","март","апрель","май","июнь","июль","август","сентябрь","октябрь","ноябрь","декабрь"];
@@ -290,7 +297,7 @@ function makeDb(uid){
 /* ---------- statuses ---------- */
 var STATUS_SETS = {
   casting: [["pending","В ожидании"],["done","Подтверждён"],["rejected","Отказ"],["cancelled","Отменён"]],
-  option:  [["pending","В ожидании"],["done","Подтверждён"],["rejected","Отказ"],["cancelled","Отменён"]],
+  option:  [["pending","В ожидании"],["awaiting","Ждём сумму"],["done","Подтверждён"],["rejected","Отказ"],["cancelled","Отменён"]],
   job:     [["pending","Подтверждена (впереди)"],["done","Выполнено"],["cancelled","Отменена"]],
   free:    [["pending","Запланирована"],["done","Выполнена"],["cancelled","Отменена"]]
 };
@@ -300,7 +307,8 @@ function statusLabel(k,s){
   var o = statusOptionsFor(k).filter(function(x){ return x[0]===s; })[0];
   return o ? o[1] : String(s);
 }
-function badgeCls(s){ return s==="done" ? "b-done" : s==="pending" ? "b-pending" : "b-cancel"; }
+function badgeCls(s){ return s==="done" ? "b-done" : (s==="pending"||s==="awaiting") ? "b-pending" : "b-cancel"; }
+function hasPay(e){ return (e.kind==="job" || e.kind==="option") && e.status==="done"; }
 
 /* ---------- stats ---------- */
 function computeStats(mKey){
@@ -316,7 +324,7 @@ function computeStats(mKey){
   }).reduce(function(s,e){ return s+e.netReceived; }, 0);
 
   var pendingGross = entries.filter(function(e){
-    return e.kind==="job" && e.status==="done" && e.pay==="pending" && e.amountValue;
+    return hasPay(e) && e.pay==="pending" && e.amountValue;
   }).reduce(function(s,e){ return s+e.amountValue; }, 0);
 
   var pairs = entries.filter(function(e){ return e.amountType==="gross" && e.amountValue && e.netReceived; });
@@ -327,7 +335,7 @@ function computeStats(mKey){
     avgPct = Math.round(tn/tg*1000)/10;
   }
   return {castings:cast.length, cWait:cnt(cast,"pending"), cOk:cnt(cast,"done"), cNo:cnt(cast,"rejected")+cnt(cast,"cancelled"),
-    options:opts.length, oWait:cnt(opts,"pending"), oOk:cnt(opts,"done"), oNo:cnt(opts,"rejected")+cnt(opts,"cancelled"),
+    options:opts.length, oWait:cnt(opts,"pending"), oOk:cnt(opts,"done"), oAmt:cnt(opts,"awaiting"), oNo:cnt(opts,"rejected")+cnt(opts,"cancelled"),
     jobsDone:jobsDone, freeDone:freeDone, received:received, pendingGross:pendingGross, avgPct:avgPct};
 }
 
@@ -338,7 +346,7 @@ function renderStats(){
     '<div class="monthbar"><button data-nav="-1">‹</button><span class="lbl">'+label+'</span><button data-nav="1">›</button></div>'
     +'<div class="stats">'
       +'<div class="stat"><div class="n">'+s.castings+'</div><div class="l">кастингов<br>ждём '+s.cWait+' · подтв. '+s.cOk+' · отказ/отмена '+s.cNo+'</div></div>'
-      +'<div class="stat"><div class="n">'+s.options+'</div><div class="l">опшенов<br>ждём '+s.oWait+' · подтв. '+s.oOk+' · отказ/отмена '+s.oNo+'</div></div>'
+      +'<div class="stat"><div class="n">'+s.options+'</div><div class="l">опшенов<br>ждём '+s.oWait+' · подтв. '+s.oOk+(s.oAmt?' · ждут сумму '+s.oAmt:'')+' · отказ/отмена '+s.oNo+'</div></div>'
       +'<div class="stat"><div class="n">'+s.jobsDone+'</div><div class="l">съёмок сделано</div></div>'
       +'<div class="stat"><div class="n">'+s.freeDone+'</div><div class="l">фри съёмок</div></div>'
       +'<div class="money">'
@@ -392,9 +400,24 @@ async function patchEntry(id, changes, okMsg){
 function setStatus(id, status){
   var cur = entries.find(function(x){ return x.id===id; });
   if(!cur || cur.status===status) return;
+  if(cur.kind==="option" && status==="done" && !cur.amountValue){
+    askAmtFor = id; askAmtType = cur.amountType || "gross"; renderList();
+    var inp = document.querySelector('.askAmtInput[data-askid="'+id+'"]'); if(inp) inp.focus();
+    return;
+  }
   var ch = {status:status};
-  if(cur.kind==="job" && status==="done" && (!cur.pay || cur.pay==="-")) ch.pay = "pending";
+  if((cur.kind==="job" || cur.kind==="option") && status==="done" && (!cur.pay || cur.pay==="-")) ch.pay = "pending";
   patchEntry(id, ch, "Статус: " + statusLabel(cur.kind,status) + " ✓");
+}
+function confirmOptionAmount(id, val, type){
+  askAmtFor = null;
+  patchEntry(id, {status:"done", amountValue:val, amountType:type, pay:"pending"}, "Опшен подтверждён · "+fmtMoney(val)+" ✓");
+}
+function setAwaitingAmount(id){
+  askAmtFor = null;
+  var cur = entries.find(function(x){ return x.id===id; });
+  if(!cur || cur.status==="awaiting"){ renderList(); return; }
+  patchEntry(id, {status:"awaiting"}, "Ждём сумму — впиши её, когда узнаешь ✓");
 }
 function saveNote(id, note){
   var cur = entries.find(function(x){ return x.id===id; });
@@ -439,7 +462,7 @@ function renderAdd(){
   var statusHtml = opts.map(function(o){
     return '<option value="'+o[0]+'"'+(o[0]===st?' selected':'')+'>'+o[1]+'</option>';
   }).join("");
-  var showPay = addKind==="job" && st==="done";
+  var showPay = (addKind==="job" || addKind==="option") && st==="done";
   document.getElementById("addCard").innerHTML =
     '<h2>Добавить запись</h2>'
     +'<div class="toggle small" id="kindToggle">'
@@ -464,6 +487,7 @@ function renderAdd(){
       +'<div id="netWrap" style="display:'+(draft.pay==="paid" && addSumType==="gross"?'block':'none')+'"><label>Сколько пришло netto €</label><input id="fNet" type="number" step="0.01" value="'+esc(draft.net)+'" placeholder="напр. 432.98"></div>'
     +'</div>'
     +'<button class="addbtn" id="addBtn">Добавить</button>'
+    +(addKind==="option" && st==="done" ? '<p class="hint">Если сумму пока не сказали — оставь поле пустым, опшен сохранится как «Ждём сумму».</p>' : '')
     +'<p class="hint">Кастинг или опшен добавляй со статусом «В ожидании», а потом меняй статус прямо в списке ниже одним нажатием.</p>';
 
   document.getElementById("kindToggle").addEventListener("click", function(ev){
@@ -487,7 +511,8 @@ async function addEntry(){
   var agency = draft.agency.trim() || "—";
   var date = draft.date || new Date().toISOString().slice(0,10);
   var status = draft.status;
-  var showPay = addKind==="job" && status==="done";
+  if(addKind==="option" && status==="done" && !draft.amount) status = "awaiting";
+  var showPay = (addKind==="job" || addKind==="option") && status==="done";
 
   var amountType=null, amountValue=null, pay="-", netReceived=null, payDate=null;
   if(showPay){
@@ -531,7 +556,23 @@ function renderList(){
         }).join("")+'</div>';
       var tags = '<span class="tag kind">'+kindLabel(e.kind)+'</span>';
       var payAction = "";
-      if(e.kind==="job" && e.status==="done"){
+      if(e.kind==="option" && e.status==="awaiting"){
+        tags += '<span class="tag awaiting">ждём сумму</span>';
+      }
+      var askBox = "";
+      if(e.kind==="option" && (askAmtFor===e.id || e.status==="awaiting")){
+        var asking = askAmtFor===e.id;
+        askBox = '<div class="askAmt"><div class="q">'+(asking?'Подтверждаешь опшен — какая сумма?':'Сумма известна? Впиши и подтверди опшен')+'</div>'
+          +'<div class="toggle small askType" data-askid="'+id+'">'
+            +'<button type="button" data-asktype="gross" class="'+(askAmtType==="gross"?"on":"")+'">gross</button>'
+            +'<button type="button" data-asktype="net" class="'+(askAmtType==="net"?"on":"")+'">net (фикс)</button></div>'
+          +'<div class="row"><input type="number" step="0.01" class="askAmtInput" data-askid="'+id+'" placeholder="Сумма €">'
+          +'<button type="button" class="payBtn" data-askok="'+id+'">Подтвердить</button>'
+          +(asking && e.status!=="awaiting" ? '<button type="button" class="sbtn" data-askwait="'+id+'">Ожидаю сумму</button>' : '')
+          +(asking ? '<button type="button" class="sbtn" data-askcancel="'+id+'">Отмена</button>' : '')
+          +'</div></div>';
+      }
+      if(hasPay(e)){
         if(e.pay==="paid"){
           tags += '<span class="tag pay-paid">✓ netto '+(e.netReceived?fmtMoney(e.netReceived):"")+'</span>';
           if(e.amountType==="gross" && e.amountValue && e.netReceived){
@@ -551,6 +592,7 @@ function renderList(){
         +'<div class="emeta">'+esc(e.agency)+'</div>'
         +'<div class="etags">'+tags+'</div>'
         +statusControl
+        +askBox
         +'<div class="erow2">'+noteField+'</div>'
         +payAction+'</div>'
         +'<button type="button" class="edel'+(armed?' armed':'')+'" data-del="'+id+'">'+(armed?'Удалить?':'×')+'</button></div>';
@@ -561,7 +603,12 @@ function renderList(){
   if(active && active.classList && active.classList.contains("noteInput")){
     keepId = active.getAttribute("data-noteid"); keepPos = active.selectionStart;
   }
+  var askVals = {};
+  host.querySelectorAll(".askAmtInput").forEach(function(i){ if(i.value) askVals[i.getAttribute("data-askid")] = i.value; });
   host.innerHTML = html;
+  Object.keys(askVals).forEach(function(k){
+    var i = host.querySelector('.askAmtInput[data-askid="'+k+'"]'); if(i) i.value = askVals[k];
+  });
   if(keepId){
     var again = host.querySelector('.noteInput[data-noteid="'+keepId+'"]');
     if(again){ again.focus(); try{ again.setSelectionRange(keepPos,keepPos); }catch(_){} }
@@ -573,6 +620,20 @@ function wireList(){
   host.addEventListener("click", function(ev){
     var sbt = ev.target.closest("[data-setstatus]");
     if(sbt){ setStatus(sbt.getAttribute("data-setstatus"), sbt.getAttribute("data-val")); return; }
+    var at = ev.target.closest("[data-asktype]");
+    if(at){ askAmtType = at.getAttribute("data-asktype"); renderList(); return; }
+    var ok = ev.target.closest("[data-askok]");
+    if(ok){
+      var oid = ok.getAttribute("data-askok");
+      var ai = host.querySelector('.askAmtInput[data-askid="'+oid+'"]');
+      var av = ai && ai.value ? parseFloat(ai.value) : NaN;
+      if(isNaN(av) || av<=0){ showToast("Впиши сумму или нажми «Ожидаю сумму»", true); return; }
+      confirmOptionAmount(oid, av, askAmtType); return;
+    }
+    var aw = ev.target.closest("[data-askwait]");
+    if(aw){ setAwaitingAmount(aw.getAttribute("data-askwait")); return; }
+    var ac = ev.target.closest("[data-askcancel]");
+    if(ac){ askAmtFor = null; renderList(); return; }
     var del = ev.target.closest("[data-del]");
     if(del){
       var id = del.getAttribute("data-del");
